@@ -66,6 +66,9 @@ class CQtAnimateDriver:
         self.btn_pause = QtWidgets.QPushButton("暂停")
         self.btn_pause.clicked.connect(self._toggle_pause)
         btn_row.addWidget(self.btn_pause)
+        self.btn_reset = QtWidgets.QPushButton("复原")
+        self.btn_reset.clicked.connect(self._reset_view)
+        btn_row.addWidget(self.btn_reset)
         btn_row.addStretch(1)
         self.layout.addLayout(btn_row)
 
@@ -82,6 +85,10 @@ class CQtAnimateDriver:
         if auto_start:
             self.timer.start(self.interval_ms)
             self.app.exec_()
+
+    def _reset_view(self) -> None:
+        if self._driver is not None:
+            self._driver.reset_view()
 
     def _toggle_pause(self) -> None:
         self._paused = not self._paused

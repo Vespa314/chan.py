@@ -306,7 +306,6 @@ class CQtPlotDriver:
         macd_h_ration: float,
     ) -> None:
         """只建坐标系，内容由 refresh() 填充（动画首帧）。"""
-        first_plot: Optional[pg.PlotItem] = None
         row = 0
         for lv in self.lv_lst:
             axis = DateAxisItem([], orientation="bottom")
@@ -317,10 +316,6 @@ class CQtPlotDriver:
             title = f"{self.chan.code}/{lv.name.split('K_')[1]}"
             plot.setTitle(f'<span style="color:#ff0000;font-size:14pt">{title}</span>')
             plot.titleLabel.setAttr("justify", "left")
-            if first_plot is None:
-                first_plot = plot
-            else:
-                plot.setXLink(first_plot)
 
             items: List[pg.PlotItem] = [plot]
             row += 1
@@ -328,8 +323,7 @@ class CQtPlotDriver:
                 macd_axis = DateAxisItem([], orientation="bottom")
                 ax_macd = self.widget.addPlot(row=row, col=0, axisItems={"bottom": macd_axis})
                 ax_macd.showGrid(x=True, y=True, alpha=0.3)
-                if first_plot is not None:
-                    ax_macd.setXLink(first_plot)
+                ax_macd.setXLink(plot)
                 self.widget.ci.layout.setRowStretchFactor(row - 1, 10)
                 self.widget.ci.layout.setRowStretchFactor(row, max(1, int(10 * macd_h_ration)))
                 items.append(ax_macd)
@@ -353,7 +347,6 @@ class CQtPlotDriver:
                 ErrCode.PLOT_ERR,
             )
 
-        first_plot: Optional[pg.PlotItem] = None
         row = 0
         plot_macd: Dict[KL_TYPE, bool] = {
             kl_type: conf.get("plot_macd", False) for kl_type, conf in self._parsed_config.items()
@@ -377,10 +370,6 @@ class CQtPlotDriver:
             plot.setTitle(f'<span style="color:#ff0000;font-size:14pt">{title}</span>')
             plot.titleLabel.setAttr("justify", "left")
             plot.setXRange(x_limits[0], x_limits[1] + 1, padding=0)
-            if first_plot is None:
-                first_plot = plot
-            else:
-                plot.setXLink(first_plot)
 
             ax_macd: Optional[pg.PlotItem] = None
             items: List[pg.PlotItem] = [plot]
@@ -390,7 +379,7 @@ class CQtPlotDriver:
                 ax_macd = self.widget.addPlot(row=row, col=0, axisItems={"bottom": macd_axis})
                 ax_macd.showGrid(x=True, y=True, alpha=0.3)
                 ax_macd.setXRange(x_limits[0], x_limits[1] + 1, padding=0)
-                ax_macd.setXLink(first_plot)
+                ax_macd.setXLink(plot)
                 self.widget.ci.layout.setRowStretchFactor(row - 1, 10)
                 self.widget.ci.layout.setRowStretchFactor(row, max(1, int(10 * macd_h_ration)))
                 items.append(ax_macd)
@@ -770,9 +759,39 @@ class CQtPlotDriver:
             if name.startswith("draw_"):
                 show_func_helper(getattr(self, name))
 
+    def reset_view(self) -> None:
+        """把各坐标轴恢复到刚画完时的全图范围。"""
+        for plots in self.plot_items.values():
+            for plot in plots:
+                plot.enableAutoRange(axis="xy")
+                plot.autoRange()
+        for view in self._twin_views:
+            view.enableAutoRange(axis="xy")
+            view.autoRange()
+
+    def _ensure_shell(self) -> QtWidgets.QWidget:
+        shell = getattr(self, "_shell", None)
+        if shell is not None:
+            return shell
+        shell = QtWidgets.QWidget()
+        shell.setWindowTitle(self.widget.windowTitle())
+        shell.resize(self.widget.width(), self.widget.height() + 36)
+        layout = QtWidgets.QVBoxLayout(shell)
+        layout.setContentsMargins(4, 4, 4, 4)
+        row = QtWidgets.QHBoxLayout()
+        reset_btn = QtWidgets.QPushButton("复原")
+        reset_btn.clicked.connect(self.reset_view)
+        row.addWidget(reset_btn)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addWidget(self.widget, stretch=1)
+        self._shell = shell
+        return shell
+
     def show(self) -> None:
         """显示窗口并进入 Qt 事件循环。"""
-        self.widget.show()
+        shell = self._ensure_shell()
+        shell.show()
         if self.app is not None:
             self.app.exec_()
 
@@ -1041,7 +1060,7 @@ class CQtPlotDriver:
         meta: CChanPlotMeta,
         ax: pg.PlotItem,
         lv: KL_TYPE,
-        width: float = 5,
+        width: float = 3,
         color: ColorLike = "g",
         sub_lv_cnt: Optional[int] = None,
         facecolor: ColorLike = "green",
@@ -1249,8 +1268,8 @@ class CQtPlotDriver:
         meta: CChanPlotMeta,
         ax: pg.PlotItem,
         color: ColorLike = "red",
-        linewidth: float = 10,
-        sub_linewidth: float = 4,
+        linewidth: float = 2,
+        sub_linewidth: float = 0.5,
         x_limits: Optional[XLimits] = None,
     ) -> None:
         linewidth = max(linewidth, 2)
@@ -1265,7 +1284,7 @@ class CQtPlotDriver:
             for sub_zs_meta in zs_meta.sub_zs_lst:
                 self._add_rect(
                     ax, sub_zs_meta.begin, sub_zs_meta.low, sub_zs_meta.w, sub_zs_meta.h,
-                    color, width=sub_linewidth, dashed=not zs_meta.is_sure,
+                    color, width=max(sub_linewidth, 0.5), dashed=not zs_meta.is_sure,
                 )
 
     def draw_macd(

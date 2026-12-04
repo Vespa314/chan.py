@@ -8,6 +8,7 @@ class DATA_SRC(Enum):
     CSV = auto()
     AKSHARE = auto()
     QAClickhouse = auto()
+    DuckDBParquet = auto()
 
 
 class KL_TYPE(Enum):

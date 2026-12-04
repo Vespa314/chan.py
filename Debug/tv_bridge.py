@@ -1,13 +1,14 @@
 """把 CChan 的笔、线段、中枢、买卖点按图表前端的 JSON 契约提供出去。
 
 前端 `charting_library前端完整版` 把 `/api` 代理到本服务（默认 127.0.0.1:3000）。
-数据来自 ClickHouse 前复权 K 线，只读调用 CChan，不改笔、线段、中枢算法。
+数据来自 ashare_data_lake 的 parquet（DuckDB 直接读取），前复权 K 线。
+只读调用 CChan，不改笔、线段、中枢算法。
 
-支持的周期：1d、1m、5m。股票代码用交易所后缀，例如 XSHE:000001 → 000001.XSHE。
+支持的周期：1d、1m、5m、15m、30m、60m。股票代码用交易所后缀，例如 XSHE:000001 → 000001.XSHE。
 
 启动（在 chan.py 根目录）::
 
-    /home/tedzenghk/MyProject/quantaxis/.venv/bin/python Debug/tv_bridge.py
+    /home/tedzenghk/MyProject/chan.py/.venv/bin/python Debug/tv_bridge.py
 """
 from __future__ import annotations
 
@@ -16,9 +17,10 @@ import math
 import os
 import sys
 import threading
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -27,16 +29,23 @@ from Chan import CChan
 from ChanConfig import CChanConfig
 from Common.CEnum import AUTYPE, DATA_SRC, KL_TYPE
 from Common.ChanException import CChanException
+from DataAPI.DuckdbParquetAPI import lake_root, parquet_revision
 
 _FREQ = {
     "1d": KL_TYPE.K_DAY,
     "1m": KL_TYPE.K_1M,
     "5m": KL_TYPE.K_5M,
+    "15m": KL_TYPE.K_15M,
+    "30m": KL_TYPE.K_30M,
+    "60m": KL_TYPE.K_60M,
 }
 _BEGIN = {
     KL_TYPE.K_DAY: "2020-01-01",
     KL_TYPE.K_1M: "2024-12-01",
     KL_TYPE.K_5M: "2024-06-01",
+    KL_TYPE.K_15M: "2024-01-01",
+    KL_TYPE.K_30M: "2023-01-01",
+    KL_TYPE.K_60M: "2022-01-01",
 }
 _BSP_NAME = {
     "1": "T1",
@@ -56,7 +65,8 @@ _EXCHANGE_SUFFIX = {
 }
 
 _lock = threading.Lock()
-_cache: dict[tuple[str, str], CChan] = {}
+_cache: dict[tuple[str, str, float], CChan] = {}
+_sessions: dict[str, dict[str, Any]] = {}
 
 
 def _order_book_id(exchange: str, symbol: str) -> str:
@@ -66,7 +76,7 @@ def _order_book_id(exchange: str, symbol: str) -> str:
         return symbol
     suffix = _EXCHANGE_SUFFIX.get(exchange)
     if suffix is None:
-        raise ValueError(f"chan.py 没有 {exchange}:{symbol} 的行情源，当前桥接只接 ClickHouse 股票（XSHE / XSHG）")
+        raise ValueError(f"chan.py 没有 {exchange}:{symbol} 的行情源，当前桥接只接数据湖股票与指数（XSHE / XSHG）")
     return f"{symbol}{suffix}"
 
 
@@ -83,6 +93,9 @@ def _parse_bound(text: str | None) -> float | None:
 
 
 def _unix(ctime) -> int:
+    """日线用交易日 00:00 UTC。TradingView 的日 K 只认这个时间，23:59 会对不上笔和段。"""
+    if getattr(ctime, "auto", False) and ctime.hour == 0 and ctime.minute == 0:
+        return int(datetime(ctime.year, ctime.month, ctime.day, tzinfo=timezone.utc).timestamp())
     return int(ctime.ts)
 
 
@@ -106,17 +119,18 @@ def _load(exchange: str, symbol: str, freq: str) -> tuple[str, CChan]:
     code = _order_book_id(exchange, symbol)
     if freq not in _FREQ:
         raise ValueError(f"周期 {freq} 未接入，当前支持 {', '.join(_FREQ)}")
-    key = (code, freq)
+    lv = _FREQ[freq]
+    revision = parquet_revision(code, lv, _BEGIN[lv], None)
+    key = (code, freq, revision)
     with _lock:
         cached = _cache.get(key)
         if cached is not None:
             return code, cached
-        lv = _FREQ[freq]
         chan = CChan(
             code=code,
             begin_time=_BEGIN[lv],
             end_time=None,
-            data_src=DATA_SRC.QAClickhouse,
+            data_src=DATA_SRC.DuckDBParquet,
             lv_list=[lv],
             config=CChanConfig({
                 "trigger_step": False,
@@ -224,6 +238,71 @@ def _slice(items: list[dict[str, Any]], start: float | None, end: float | None) 
     return [item for item in items if _overlap(item["t0"], item["t1"], start, end)]
 
 
+def _replay_start(exchange: str, symbol: str, freq: str, at: str | None) -> dict[str, Any]:
+    code, chan = _load(exchange, symbol, freq)
+    bars = _bars(chan, None, None, None)
+    cursor = 0
+    at_ts = _parse_bound(at)
+    if at_ts is not None:
+        while cursor < len(bars) and bars[cursor]["t"] < at_ts:
+            cursor += 1
+    session_id = uuid.uuid4().hex
+    _sessions[session_id] = {
+        "code": code,
+        "exchange": exchange,
+        "symbol": symbol,
+        "freq": freq,
+        "chan": chan,
+        "bars": bars,
+        "cursor": cursor,
+    }
+    return {
+        "session_id": session_id,
+        "exchange": exchange,
+        "symbol": symbol,
+        "freq": freq,
+        "remaining": len(bars) - cursor,
+        "counts": {"bars": len(bars)},
+    }
+
+
+def _replay_step(session_id: str, n: int) -> dict[str, Any]:
+    session = _sessions.get(session_id)
+    if session is None:
+        raise ValueError(f"回放会话不存在: {session_id}")
+    if n < 1:
+        n = 1
+    bars: list[dict[str, Any]] = session["bars"]
+    cursor = session["cursor"]
+    pushed = bars[cursor:cursor + n]
+    session["cursor"] = cursor + len(pushed)
+    return {
+        "session_id": session_id,
+        "pushed": len(pushed),
+        "remaining": len(bars) - session["cursor"],
+        "bars": pushed,
+        "counts": {},
+        "delta": {},
+        "new": {},
+    }
+
+
+def _replay_chan(session_id: str, start: float | None, end: float | None) -> dict[str, Any]:
+    session = _sessions.get(session_id)
+    if session is None:
+        raise ValueError(f"回放会话不存在: {session_id}")
+    bars: list[dict[str, Any]] = session["bars"]
+    cursor = session["cursor"]
+    cutoff = bars[cursor - 1]["t"] if cursor else None
+    if end is None or (cutoff is not None and end > cutoff):
+        end = cutoff
+    payload = _chan_slice(session["code"], session["freq"], session["chan"], start, end)
+    if cutoff is not None:
+        for key in ("bis", "segs", "zs", "segzs"):
+            payload[key] = [item for item in payload[key] if item["t1"] <= cutoff]
+    return payload
+
+
 def _chan_slice(code: str, freq: str, chan: CChan, start: float | None, end: float | None) -> dict[str, Any]:
     kl = chan[0]
     bis = []
@@ -270,10 +349,43 @@ class _Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        path = parsed.path.rstrip("/") or "/"
+        parts = [part for part in path.split("/") if part]
+        try:
+            if parts == ["replay", "start"]:
+                exchange = qs.get("exchange", ["XSHE"])[0]
+                symbol = qs.get("symbol", [""])[0]
+                freq = qs.get("freq", ["1d"])[0]
+                at = qs.get("at", [None])[0]
+                self._send(200, _replay_start(exchange, symbol, freq, at))
+                return
+            if len(parts) == 3 and parts[0] == "replay" and parts[2] == "step":
+                n_text = qs.get("n", ["1"])[0]
+                self._send(200, _replay_step(parts[1], int(n_text)))
+                return
+            self._send(404, {"error": f"未知路径 {path}"})
+        except (CChanException, ValueError) as exc:
+            self._send(400, {"error": str(exc)})
+        except Exception as exc:
+            self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        parts = [part for part in path.split("/") if part]
+        if len(parts) == 2 and parts[0] == "replay":
+            _sessions.pop(parts[1], None)
+            self._send(200, {"ok": True})
+            return
+        self._send(404, {"error": f"未知路径 {path}"})
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -281,16 +393,22 @@ class _Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         try:
             if path == "/health":
-                self._send(200, {"ok": True, "data_root": "chan.py QAClickhouse"})
+                self._send(200, {"ok": True, "data_root": str(lake_root())})
                 return
             if path == "/symbols":
                 self._send(200, {"symbols": [
-                    {"exchange": "XSHE", "symbol": "000001", "name": "平安银行", "freqs": ["1d", "1m", "5m"]},
-                    {"exchange": "XSHG", "symbol": "000300", "name": "沪深300", "freqs": ["1d"]},
+                    {"exchange": "XSHE", "symbol": "000001", "name": "平安银行", "freqs": list(_FREQ)},
+                    {"exchange": "XSHG", "symbol": "000300", "name": "沪深300", "freqs": list(_FREQ)},
                 ]})
                 return
             if path == "/backtest/strategies":
                 self._send(200, {"strategies": []})
+                return
+            parts = [part for part in path.split("/") if part]
+            if len(parts) == 3 and parts[0] == "replay" and parts[2] == "chan":
+                start = _parse_bound(qs.get("from", [None])[0])
+                end = _parse_bound(qs.get("to", [None])[0])
+                self._send(200, _replay_chan(parts[1], start, end))
                 return
             if path in ("/bars", "/chan"):
                 exchange = qs.get("exchange", ["XSHE"])[0]
