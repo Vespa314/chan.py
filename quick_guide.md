@@ -209,7 +209,7 @@ chan_new = CChan.chan_load_pickle("chan.pkl")
 
 处理方法：如果数据级别为天级别以下（不包含天级别），且K线时间可能出现0点0分数据，那么在数据源类中返回的K线时间CTime中，把auto设置为False即可；
 
-根本原因：一般日线K的时间都不包含小时信息，或者为0点0分，为了处理天级别+分钟级别K线时间对齐问题，auto 设置为 True（这是默认设置）则会自动将天的小时分钟信息设置为23:59，从而保证当天的分钟线为对应日期的次级别K线；但是对于数字货币类的分钟K线，如果也出现0点0分，则会有误判；
+根本原因：一般日线K的时间都不包含小时信息，或者为0点0分，为了处理天级别+分钟级别K线时间对齐问题，auto 设置为 True（这是默认设置）则会自动将天的时间设置为23:59:59，从而保证当天的分钟线/秒线为对应日期的次级别K线；但是对于数字货币类的分钟K线，如果也出现0点0分，则会有误判；
 
 ### 我觉得线段画的不太对
 线段逻辑简要说明可以参考[线段](#线段)一章，如果不太能理解划段的结果，可以在画图开关里面打开`plot_eigen`开关绘制出特征序列辅助分析。
@@ -398,7 +398,11 @@ item_dict为一个字典：
 ```
 
 ### CTime
-构造`CTime(year, month, day, hour, minute)`实例即可；
+构造`CTime(year, month, day, hour, minute)`实例即可；秒级 K 线可以传入第六个参数`second`。
+
+也可以用`CTime.from_str`解析字符串，支持`YYYY-MM-DD`、`YYYYMMDD`、`YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYYMMDDHHMMSS`和`YYYYMMDDHHMMSSmmm`（毫秒会被截断）。纯日期默认`auto=True`，带时间的默认`auto=False`，也可以显式传入`auto`。
+
+非零秒会显示在`str(t)`和`t.to_str()`中，如`2026/07/03 09:30:01`；整分钟仍显示为`HH:MM`，需要固定显示秒时调用`t.to_str(show_seconds=True)`。
 
 
 ### 初始化和结束
