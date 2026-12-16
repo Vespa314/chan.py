@@ -1,8 +1,8 @@
-from datetime import datetime
+from datetime import date, datetime
 
 
 class CTime:
-    def __init__(self, year, month, day, hour, minute, second=0, auto=True):
+    def __init__(self, year, month, day, hour, minute, second=0, auto=True, *, trading_day=None):
         self.year = year
         self.month = month
         self.day = day
@@ -10,6 +10,8 @@ class CTime:
         self.minute = minute
         self.second = second
         self.auto = auto  # 自适应对天的理解
+        # 期货夜盘所属交易日：用于归属日线及以上父级别和日期一致性检查，不影响 ts 与排序
+        self._trading_day = self.parse_trading_day(trading_day) if trading_day is not None else None
         self.set_timestamp()  # set self.ts
 
     def __str__(self):
@@ -24,8 +26,28 @@ class CTime:
             text += f":{self.second:02}"
         return text
 
+    @staticmethod
+    def parse_trading_day(value):
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str) and len(value) in (8, 10):
+            t = CTime.from_str(value)
+            return date(t.year, t.month, t.day)
+        raise ValueError(f"invalid trading day: {value!r}")
+
+    @property
+    def has_trading_day(self):
+        return getattr(self, '_trading_day', None) is not None
+
+    @property
+    def trading_day(self):
+        # getattr 兼容不含该字段的旧 pickle
+        return getattr(self, '_trading_day', None) or date(self.year, self.month, self.day)
+
     @classmethod
-    def from_str(cls, value, auto=None):
+    def from_str(cls, value, auto=None, *, trading_day=None):
         """
         支持 YYYY-MM-DD、YYYYMMDD、YYYY-MM-DD HH:MM、YYYY-MM-DD HH:MM:SS、
         YYYYMMDDHHMMSS 和 YYYYMMDDHHMMSSmmm(毫秒被截断)。
@@ -45,7 +67,7 @@ class CTime:
         if auto is None:
             auto = n in (8, 10)
         # 越界的日期或时间由 set_timestamp 里的 datetime 抛出 ValueError
-        return cls(year, month, day, hour, minute, second, auto=auto)
+        return cls(year, month, day, hour, minute, second, auto=auto, trading_day=trading_day)
 
     def toDateStr(self, splt=''):
         return f"{self.year:04}{splt}{self.month:02}{splt}{self.day:02}"
