@@ -9,15 +9,42 @@ from KLine.KLine_Unit import CKLine_Unit
 from .CommonStockAPI import CCommonStockApi
 
 
+TRADING_DAY_COLUMN = 'trading_day'  # 可选列：行情源/交易所给出的交易日，如期货夜盘归属的下一交易日
+
+
 def create_item_dict(data, column_name, auto=True):
-    for i in range(len(data)):
-        data[i] = parse_time_column(data[i], auto) if column_name[i] == DATA_FIELD.FIELD_TIME else str2float(data[i])
-    return dict(zip(column_name, data))
+    trading_day = None
+    if TRADING_DAY_COLUMN in column_name:
+        trading_day = data[column_name.index(TRADING_DAY_COLUMN)].strip() or None
+    item = {}
+    for name, value in zip(column_name, data):
+        if name == TRADING_DAY_COLUMN:
+            continue
+        item[name] = parse_time_column(value, auto, trading_day) if name == DATA_FIELD.FIELD_TIME else str2float(value)
+    return item
 
 
-def parse_time_column(inp, auto=True):
+def parse_time_column(inp, auto=True, trading_day=None):
     # 20210902113000000 / 20210902113000 / 2021-09-13 / 2021-09-13 11:30 / 2021-09-13 11:30:01
-    return CTime.from_str(inp, auto=auto)
+    return CTime.from_str(inp, auto=auto, trading_day=trading_day)
+
+
+def parse_bound(value):
+    if value is None:
+        return None
+    try:
+        return CTime.from_str(value)
+    except ValueError:
+        raise CChanException(f"带{TRADING_DAY_COLUMN}列的CSV无法解析起止时间: {value}", ErrCode.PARA_ERROR)
+
+
+def out_of_range(time, begin, end):
+    # 纯日期边界按交易日比较（包含该交易日之前的夜盘），带时间的边界按实际时间比较
+    if begin is not None and (time.trading_day < begin.trading_day if begin.auto else time.ts < begin.ts):
+        return True
+    if end is not None and (time.trading_day > end.trading_day if end.auto else time.ts > end.ts):
+        return True
+    return False
 
 
 class CSV_API(CCommonStockApi):
@@ -43,17 +70,32 @@ class CSV_API(CCommonStockApi):
         if not os.path.exists(file_path):
             raise CChanException(f"file not exist: {file_path}", ErrCode.SRC_DATA_NOT_FOUND)
 
+        columns = list(self.columns)
+        auto = not kltype_lt_day(self.k_type)
+        bounds = None
         for line_number, line in enumerate(open(file_path, 'r')):
-            if self.headers_exist and line_number == 0:
-                continue
             data = line.strip("\n").split(",")
-            if len(data) != len(self.columns):
+            if self.headers_exist and line_number == 0:
+                # 表头最后一列为 trading_day 时自动启用交易日；无表头时可在 self.columns 末尾追加该列
+                if data[-1].strip() == TRADING_DAY_COLUMN and TRADING_DAY_COLUMN not in columns:
+                    columns.append(TRADING_DAY_COLUMN)
+                continue
+            if len(data) != len(columns):
                 raise CChanException(f"file format error: {file_path}", ErrCode.SRC_DATA_FORMAT_ERROR)
-            if self.begin_date is not None and data[self.time_column_idx] < self.begin_date:
+            if TRADING_DAY_COLUMN not in columns:
+                # 不带交易日的 CSV 保持原有的字符串比较
+                if self.begin_date is not None and data[self.time_column_idx] < self.begin_date:
+                    continue
+                if self.end_date is not None and data[self.time_column_idx] > self.end_date:
+                    continue
+                yield CKLine_Unit(create_item_dict(data, columns, auto=auto))
                 continue
-            if self.end_date is not None and data[self.time_column_idx] > self.end_date:
+            if bounds is None:
+                bounds = (parse_bound(self.begin_date), parse_bound(self.end_date))
+            item = create_item_dict(data, columns, auto=auto)
+            if out_of_range(item[DATA_FIELD.FIELD_TIME], *bounds):
                 continue
-            yield CKLine_Unit(create_item_dict(data, self.columns, auto=not kltype_lt_day(self.k_type)))
+            yield CKLine_Unit(item)
 
     def SetBasciInfo(self):
         pass
