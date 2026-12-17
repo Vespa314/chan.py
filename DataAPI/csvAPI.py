@@ -3,41 +3,21 @@ import os
 from Common.CEnum import DATA_FIELD, KL_TYPE
 from Common.ChanException import CChanException, ErrCode
 from Common.CTime import CTime
-from Common.func_util import str2float
+from Common.func_util import kltype_lt_day, str2float
 from KLine.KLine_Unit import CKLine_Unit
 
 from .CommonStockAPI import CCommonStockApi
 
 
-def create_item_dict(data, column_name):
+def create_item_dict(data, column_name, auto=True):
     for i in range(len(data)):
-        data[i] = parse_time_column(data[i]) if column_name[i] == DATA_FIELD.FIELD_TIME else str2float(data[i])
+        data[i] = parse_time_column(data[i], auto) if column_name[i] == DATA_FIELD.FIELD_TIME else str2float(data[i])
     return dict(zip(column_name, data))
 
 
-def parse_time_column(inp):
-    # 20210902113000000
-    # 2021-09-13
-    if len(inp) == 10:
-        year = int(inp[:4])
-        month = int(inp[5:7])
-        day = int(inp[8:10])
-        hour = minute = 0
-    elif len(inp) == 17:
-        year = int(inp[:4])
-        month = int(inp[4:6])
-        day = int(inp[6:8])
-        hour = int(inp[8:10])
-        minute = int(inp[10:12])
-    elif len(inp) == 19:
-        year = int(inp[:4])
-        month = int(inp[5:7])
-        day = int(inp[8:10])
-        hour = int(inp[11:13])
-        minute = int(inp[14:16])
-    else:
-        raise Exception(f"unknown time column from csv:{inp}")
-    return CTime(year, month, day, hour, minute)
+def parse_time_column(inp, auto=True):
+    # 20210902113000000 / 20210902113000 / 2021-09-13 / 2021-09-13 11:30 / 2021-09-13 11:30:01
+    return CTime.from_str(inp, auto=auto)
 
 
 class CSV_API(CCommonStockApi):
@@ -73,7 +53,7 @@ class CSV_API(CCommonStockApi):
                 continue
             if self.end_date is not None and data[self.time_column_idx] > self.end_date:
                 continue
-            yield CKLine_Unit(create_item_dict(data, self.columns))
+            yield CKLine_Unit(create_item_dict(data, self.columns, auto=not kltype_lt_day(self.k_type)))
 
     def SetBasciInfo(self):
         pass
