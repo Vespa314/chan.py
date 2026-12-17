@@ -255,7 +255,7 @@ class CChan:
                 except StopIteration:
                     break
 
-            if parent_klu and self.is_after_parent(kline_unit, parent_klu, lv_idx):
+            if parent_klu and kline_unit.time > parent_klu.time:
                 self.klu_cache[lv_idx] = kline_unit
                 break
             kline_unit.set_pre_klu(pre_klu)
@@ -270,17 +270,10 @@ class CChan:
             if lv_idx == 0 and step:
                 yield self
 
-    def is_after_parent(self, kline_unit, parent_klu, lv_idx):
-        # 带交易日的日内K线（如期货夜盘）按交易日归属到日线及以上的父级别；
-        # 其余情况沿用按实际结束时间对齐，日内级别之间也始终按实际时间对齐
-        if kline_unit.time.has_trading_day and \
-           self.lv_list[lv_idx-1].value >= KL_TYPE.K_DAY.value > self.lv_list[lv_idx].value:
-            return kline_unit.time.trading_day > parent_klu.time.trading_day
-        return kline_unit.time > parent_klu.time
-
     def check_kl_consitent(self, parent_klu, sub_klu):
-        # 未设置交易日时 trading_day 就是自然日期，与原来的年月日比较等价
-        if parent_klu.time.trading_day != sub_klu.time.trading_day:
+        if parent_klu.time.year != sub_klu.time.year or \
+           parent_klu.time.month != sub_klu.time.month or \
+           parent_klu.time.day != sub_klu.time.day:
             self.kl_inconsistent_detail[str(parent_klu.time)].append(sub_klu.time)
             if self.conf.print_warning:
                 print(f"[WARNING-{self.code}]父级别时间是{parent_klu.time}，次级别时间却是{sub_klu.time}")
