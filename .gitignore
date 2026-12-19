@@ -1,5 +1,6 @@
 *.py[co]
 __pycache__
+.venv/
 *-checkpoint.ipynb
 *.vscode
 *.log
